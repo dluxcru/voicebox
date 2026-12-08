@@ -22,6 +22,22 @@ from .base import (
 from ..utils.cache import get_cache_key, get_cached_voice_prompt, cache_voice_prompt
 from ..utils.audio import load_audio
 
+# Whisper's fixed input window: 30 s at 16 kHz.
+WHISPER_WINDOW_SAMPLES = 30 * 16000
+
+
+def _uses_chunked_long_form(model_size: str) -> bool:
+    """CrisperWhisper models need the chunked pipeline for audio over 30 s.
+
+    Sequential long-form decoding depends on timestamp tokens, and the
+    CrisperWhisper 2.0 fine-tune does not predict them reliably: it emits
+    ``[verbatim_N]`` tokens and skips whole windows (crisper-small, DLU-481:
+    60 s clip -> 69 words sequential vs 133 chunked; 90 s -> 148 vs 212).
+    The OpenAI checkpoints do better with sequential decoding (base, 90 s:
+    209 words sequential vs 174 chunked, and 3x faster), so they keep it.
+    """
+    return model_size.startswith("crisper-")
+
 
 class PyTorchTTSBackend:
     """PyTorch-based TTS backend using Qwen3-TTS."""
@@ -348,23 +364,48 @@ class PyTorchSTTBackend:
             # state — forcing offline here (issue #462) broke online users
             # whose `get_decoder_prompt_ids` / tokenizer calls issue
             # legitimate metadata lookups.
-            # Process audio
-            inputs = self.processor(
-                audio,
-                sampling_rate=16000,
-                return_tensors="pt",
-            )
-            inputs = inputs.to(self.device)
+            # Whisper sees one 30 s window. The processor's defaults pad *and
+            # truncate* to that window, so audio longer than 30 s used to be
+            # cut silently and only its first 30 s transcribed (DLU-481).
+            long_form = len(audio) > WHISPER_WINDOW_SAMPLES
 
-            # Generate transcription
-            # If language is provided, force it; otherwise let Whisper auto-detect
-            generate_kwargs = {}
-            if language:
-                forced_decoder_ids = self.processor.get_decoder_prompt_ids(
-                    language=language,
-                    task="transcribe",
-                )
-                generate_kwargs["forced_decoder_ids"] = forced_decoder_ids
+            if long_form and _uses_chunked_long_form(self.model_size):
+                return self._transcribe_chunked(audio, language)
+
+            # Default long-form path: transformers' sequential long-form
+            # generation. Keep every frame (truncation=False), pass the
+            # attention mask, and request timestamps, which long-form decoding
+            # needs to move the window forward.
+            if long_form:
+                inputs = self.processor(
+                    audio,
+                    sampling_rate=16000,
+                    return_tensors="pt",
+                    truncation=False,
+                    padding="longest",
+                    return_attention_mask=True,
+                ).to(self.device)
+                generate_kwargs = {
+                    "attention_mask": inputs["attention_mask"],
+                    "return_timestamps": True,
+                    "task": "transcribe",
+                }
+                if language:
+                    generate_kwargs["language"] = language
+            else:
+                inputs = self.processor(
+                    audio,
+                    sampling_rate=16000,
+                    return_tensors="pt",
+                ).to(self.device)
+                # If language is provided, force it; otherwise let Whisper auto-detect
+                generate_kwargs = {}
+                if language:
+                    forced_decoder_ids = self.processor.get_decoder_prompt_ids(
+                        language=language,
+                        task="transcribe",
+                    )
+                    generate_kwargs["forced_decoder_ids"] = forced_decoder_ids
 
             with torch.no_grad():
                 predicted_ids = self.model.generate(
@@ -382,3 +423,27 @@ class PyTorchSTTBackend:
 
         # Run blocking transcription in thread pool
         return await asyncio.to_thread(_transcribe_sync)
+
+    def _transcribe_chunked(self, audio: np.ndarray, language: Optional[str]) -> str:
+        """Long-form transcription with the chunked ASR pipeline (30 s chunks
+        with overlap, merged on tokens; no timestamp tokens needed).
+
+        The pipeline is built per call, not cached, so ``unload_model`` still
+        frees the weights and a model switch cannot leave it on old weights.
+        """
+        from transformers import pipeline
+
+        asr = pipeline(
+            "automatic-speech-recognition",
+            model=self.model,
+            tokenizer=self.processor.tokenizer,
+            feature_extractor=self.processor.feature_extractor,
+            chunk_length_s=30,
+            device=self.device,
+        )
+        generate_kwargs = {"task": "transcribe"}
+        if language:
+            generate_kwargs["language"] = language
+        with torch.no_grad():
+            result = asr(audio, generate_kwargs=generate_kwargs)
+        return result["text"].strip()
