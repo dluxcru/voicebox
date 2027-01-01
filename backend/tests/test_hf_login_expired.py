@@ -95,6 +95,7 @@ def test_partial_cache_falls_back_online(monkeypatch, whisper_calls):
 
 
 def test_401_with_token_blames_the_login(monkeypatch):
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_DISABLE_IMPLICIT_TOKEN", False)
     monkeypatch.setattr("huggingface_hub.get_token", lambda: "hf_expired")
     err = base.hf_login_rejected_error(_rewrapped_401())
     assert err is not None and "login token" in str(err)
@@ -112,6 +113,7 @@ def test_other_errors_are_left_alone(monkeypatch):
 
 
 def test_load_progress_reports_the_login_error(monkeypatch):
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_DISABLE_IMPLICIT_TOKEN", False)
     monkeypatch.setattr("huggingface_hub.get_token", lambda: "hf_expired")
     task_manager = MagicMock()
     monkeypatch.setattr(base, "get_task_manager", lambda: task_manager)
@@ -181,3 +183,18 @@ def test_incomplete_local_dir_falls_back_online(monkeypatch):
 
     assert load_from_cache_first("Qwen/x", True, load) == "m"
     assert calls == ["/cache/snap", "Qwen/x"]
+
+
+# DLU-523: third-party loaders (zipvoice, tada) hardcode repo ids, so the only
+# fix that covers them is to stop sending the stored login at all.
+
+def test_backend_import_disables_the_stored_login():
+    from huggingface_hub import constants
+
+    assert constants.HF_HUB_DISABLE_IMPLICIT_TOKEN is True
+
+
+def test_401_is_not_blamed_on_a_login_that_is_not_sent(monkeypatch):
+    monkeypatch.setattr("huggingface_hub.get_token", lambda: "hf_expired")
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_DISABLE_IMPLICIT_TOKEN", True)
+    assert base.hf_login_rejected_error(_rewrapped_401()) is None
