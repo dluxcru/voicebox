@@ -254,9 +254,11 @@ def hf_login_rejected_error(exc: BaseException) -> Optional[RuntimeError]:
     else:
         return None
 
-    from huggingface_hub import get_token
+    from huggingface_hub import constants, get_token
 
-    if not get_token():
+    # With the implicit token disabled (DLU-523) the login is never sent, so
+    # a 401 means a gated or missing repo, not an expired token.
+    if constants.HF_HUB_DISABLE_IMPLICIT_TOKEN or not get_token():
         return None
     return RuntimeError(
         "Hugging Face rejected the stored login token (HTTP 401); it has probably "
