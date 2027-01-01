@@ -265,6 +265,31 @@ def hf_login_rejected_error(exc: BaseException) -> Optional[RuntimeError]:
     )
 
 
+def load_from_cache_first(
+    repo_id: str,
+    is_cached: bool,
+    load: Callable[[str], object],
+    cache_dir: Optional[str] = None,
+):
+    """
+    Call ``load`` with the local snapshot directory of a cached model, else the repo id.
+
+    Some loaders (qwen_tts) do not pass ``local_files_only`` to every internal
+    ``from_pretrained``, so each one contacts the Hub and fails when the stored
+    token has expired (DLU-522). A local directory path keeps them all on disk.
+    If the local load fails because the cache is incomplete, load online.
+    """
+    if is_cached:
+        from huggingface_hub import snapshot_download
+
+        try:
+            local_dir = snapshot_download(repo_id, cache_dir=cache_dir, local_files_only=True)
+            return load(local_dir)
+        except OSError:
+            logger.warning("%s is incomplete on disk; loading online", repo_id)
+    return load(repo_id)
+
+
 @contextmanager
 def model_load_progress(
     model_name: str,

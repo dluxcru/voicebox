@@ -18,6 +18,7 @@ from .base import (
     manual_seed,
     combine_voice_prompts as _combine_voice_prompts,
     model_load_progress,
+    load_from_cache_first,
 )
 from ..utils.cache import get_cache_key, get_cached_voice_prompt, cache_voice_prompt
 from ..utils.audio import load_audio
@@ -125,19 +126,15 @@ class PyTorchTTSBackend:
             tts_cache_dir = hf_constants.HF_HUB_CACHE
 
             if self.device == "cpu":
-                self.model = Qwen3TTSModel.from_pretrained(
-                    model_path,
-                    cache_dir=tts_cache_dir,
-                    torch_dtype=torch.float32,
-                    low_cpu_mem_usage=False,
-                )
+                kwargs = dict(torch_dtype=torch.float32, low_cpu_mem_usage=False)
             else:
-                self.model = Qwen3TTSModel.from_pretrained(
-                    model_path,
-                    cache_dir=tts_cache_dir,
-                    device_map=self.device,
-                    torch_dtype=torch.bfloat16,
-                )
+                kwargs = dict(device_map=self.device, torch_dtype=torch.bfloat16)
+            self.model = load_from_cache_first(
+                model_path,
+                is_cached,
+                lambda path: Qwen3TTSModel.from_pretrained(path, cache_dir=tts_cache_dir, **kwargs),
+                cache_dir=tts_cache_dir,
+            )
 
         self._current_model_size = model_size
         self.model_size = model_size
