@@ -121,3 +121,63 @@ def test_load_progress_reports_the_login_error(monkeypatch):
         with base.model_load_progress("whisper-tiny", is_cached=False):
             raise _rewrapped_401()
     assert "login token" in task_manager.error_download.call_args.args[1]
+
+
+# DLU-522: qwen_tts does not pass local_files_only to its processor and
+# speech-tokenizer loads, so a cached model must be loaded from its local
+# snapshot directory, or an expired token fails the load.
+
+def _fake_snapshot(monkeypatch, result):
+    import huggingface_hub
+
+    def fake(repo_id, cache_dir=None, local_files_only=False):
+        assert local_files_only, "must never download while resolving the cache"
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake)
+
+
+def test_cached_model_loads_from_local_dir(monkeypatch):
+    from backend.backends.base import load_from_cache_first
+
+    _fake_snapshot(monkeypatch, "/cache/snap")
+    calls = []
+    assert load_from_cache_first("Qwen/x", True, lambda p: calls.append(p) or "m") == "m"
+    assert calls == ["/cache/snap"]
+
+
+def test_uncached_model_loads_by_repo_id(monkeypatch):
+    from backend.backends.base import load_from_cache_first
+
+    _fake_snapshot(monkeypatch, AssertionError("not called"))
+    calls = []
+    load_from_cache_first("Qwen/x", False, calls.append)
+    assert calls == ["Qwen/x"]
+
+
+def test_missing_snapshot_falls_back_online(monkeypatch):
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from backend.backends.base import load_from_cache_first
+
+    _fake_snapshot(monkeypatch, LocalEntryNotFoundError("gone"))
+    calls = []
+    load_from_cache_first("Qwen/x", True, calls.append)
+    assert calls == ["Qwen/x"]
+
+
+def test_incomplete_local_dir_falls_back_online(monkeypatch):
+    from backend.backends.base import load_from_cache_first
+
+    _fake_snapshot(monkeypatch, "/cache/snap")
+    calls = []
+
+    def load(path):
+        calls.append(path)
+        if path == "/cache/snap":
+            raise OSError("speech_tokenizer/config.json missing")
+        return "m"
+
+    assert load_from_cache_first("Qwen/x", True, load) == "m"
+    assert calls == ["/cache/snap", "Qwen/x"]
