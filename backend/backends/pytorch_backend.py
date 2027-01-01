@@ -317,8 +317,26 @@ class PyTorchSTTBackend:
             model_name = WHISPER_HF_REPOS.get(model_size, f"openai/whisper-{model_size}")
             logger.info("Loading Whisper model %s on %s...", model_size, self.device)
 
-            self.processor = WhisperProcessor.from_pretrained(model_name)
-            self.model = WhisperForConditionalGeneration.from_pretrained(model_name)
+            # A downloaded model loads from disk only (DLU-509). An online load
+            # sends the stored HF token, and an expired token gets a 401 that
+            # transformers reports as "not a valid model identifier".
+            # is_model_cached checks only the weights, so if another file is
+            # missing, fall back to the online load.
+            try:
+                self.processor = WhisperProcessor.from_pretrained(
+                    model_name, local_files_only=is_cached
+                )
+                self.model = WhisperForConditionalGeneration.from_pretrained(
+                    model_name, local_files_only=is_cached
+                )
+            except OSError:
+                if not is_cached:
+                    raise
+                logger.warning(
+                    "Whisper model %s is incomplete on disk; loading online", model_size
+                )
+                self.processor = WhisperProcessor.from_pretrained(model_name)
+                self.model = WhisperForConditionalGeneration.from_pretrained(model_name)
 
         self.model.to(self.device)
         self.model_size = model_size

@@ -235,6 +235,36 @@ async def combine_voice_prompts(
     return mixed, combined_text
 
 
+def hf_login_rejected_error(exc: BaseException) -> Optional[RuntimeError]:
+    """
+    Return a clear error if Hugging Face rejected the stored login token.
+
+    transformers rewraps the 401 as "is not a local folder and is not a valid
+    model identifier", which hides the cause (DLU-509). Hugging Face also
+    answers 401 for a repo that does not exist, so blame the token only when
+    one is set. Returns None for any other error.
+    """
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(getattr(current, "response", None), "status_code", None) == 401:
+            break
+        current = current.__cause__ or current.__context__
+    else:
+        return None
+
+    from huggingface_hub import get_token
+
+    if not get_token():
+        return None
+    return RuntimeError(
+        "Hugging Face rejected the stored login token (HTTP 401); it has probably "
+        "expired. Run `hf auth login`, or `hf auth logout` if nothing needs it: "
+        "the speech models are public."
+    )
+
+
 @contextmanager
 def model_load_progress(
     model_name: str,
@@ -286,9 +316,12 @@ def model_load_progress(
     try:
         yield tracker_context
     except Exception as e:
+        login_error = hf_login_rejected_error(e)
         # Report error to both managers
-        progress_manager.mark_error(model_name, str(e))
-        task_manager.error_download(model_name, str(e))
+        progress_manager.mark_error(model_name, str(login_error or e))
+        task_manager.error_download(model_name, str(login_error or e))
+        if login_error:
+            raise login_error from e
         raise
     else:
         # Only mark complete if we were tracking a download
