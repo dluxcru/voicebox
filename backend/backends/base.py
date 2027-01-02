@@ -7,6 +7,7 @@ voice prompt combination, and model loading progress tracking.
 
 import logging
 import platform
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -292,6 +293,16 @@ def load_from_cache_first(
     return load(repo_id)
 
 
+# One model load at a time, process-wide (DLU-524). transformers'
+# init_empty_weights swaps nn.Module.register_parameter for the whole process
+# and is not thread-safe: two overlapping loads can leave the patch on, and
+# every later load then builds empty "meta" tensors until a restart.
+# RLock: a backend may load a sub-model from inside its own load.
+# ponytail: global lock, so a long download blocks other model loads until it
+# finishes; a per-repo lock would not stop the patch race.
+_MODEL_LOAD_LOCK = threading.RLock()
+
+
 @contextmanager
 def model_load_progress(
     model_name: str,
@@ -318,6 +329,11 @@ def model_load_progress(
         with model_load_progress("qwen-tts-1.7B", is_cached) as ctx:
             self.model = SomeModel.from_pretrained(...)
     """
+    with _MODEL_LOAD_LOCK:
+        yield from _model_load_progress(model_name, is_cached, filter_non_downloads)
+
+
+def _model_load_progress(model_name, is_cached, filter_non_downloads):
     if filter_non_downloads is None:
         filter_non_downloads = is_cached
 
