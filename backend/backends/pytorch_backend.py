@@ -19,6 +19,7 @@ from .base import (
     combine_voice_prompts as _combine_voice_prompts,
     model_load_progress,
     load_from_cache_first,
+    _MODEL_LOAD_LOCK,
 )
 from ..utils.cache import get_cache_key, get_cached_voice_prompt, cache_voice_prompt
 from ..utils.audio import load_audio
@@ -305,6 +306,15 @@ class PyTorchSTTBackend:
 
     def _load_model_sync(self, model_size: str):
         """Synchronous model loading."""
+        # Loads that queued behind another one on this shared backend find the
+        # model already loaded once they get the lock (DLU-524). The lock is
+        # reentrant, so model_load_progress takes it again inside.
+        with _MODEL_LOAD_LOCK:
+            if self.model is not None and self.model_size == model_size:
+                return
+            self._load_model_locked(model_size)
+
+    def _load_model_locked(self, model_size: str):
         progress_model_name = f"whisper-{model_size}"
         is_cached = self._is_model_cached(model_size)
 

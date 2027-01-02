@@ -63,3 +63,41 @@ def test_overlapping_loads_do_not_leave_meta_init_patched(monkeypatch):
         )
     finally:
         torch.nn.Module.register_parameter = original
+
+
+def test_queued_loads_on_the_shared_backend_load_the_model_once(monkeypatch):
+    """Each /transcribe poll during a download queues a load on the one shared
+    Whisper backend. The loads that waited for the lock must find the model
+    already loaded, not reload it and swap it under a running transcription."""
+    import transformers
+    from types import SimpleNamespace
+
+    from backend.backends.pytorch_backend import PyTorchSTTBackend
+
+    monkeypatch.setattr(base, "get_task_manager", lambda: MagicMock())
+    monkeypatch.setattr(base, "get_progress_manager", lambda: MagicMock())
+    loads = []
+
+    def slow_model_load(name, **kwargs):
+        loads.append(name)
+        time.sleep(0.2)  # long enough for the other threads to queue
+        return MagicMock()
+
+    names = ("WhisperProcessor", "WhisperForConditionalGeneration")
+    for cls in names:
+        getattr(transformers, cls)  # resolve lazily first, as in test_hf_login_expired
+    transformers = sys.modules["transformers"]
+    monkeypatch.setattr(transformers, "WhisperProcessor", SimpleNamespace(from_pretrained=lambda n, **k: MagicMock()))
+    monkeypatch.setattr(
+        transformers, "WhisperForConditionalGeneration", SimpleNamespace(from_pretrained=slow_model_load)
+    )
+
+    backend = PyTorchSTTBackend("base")
+    monkeypatch.setattr(backend, "_is_model_cached", lambda size: False)
+    threads = [threading.Thread(target=backend._load_model_sync, args=("small",)) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert len(loads) == 1
