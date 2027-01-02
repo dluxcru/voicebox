@@ -76,8 +76,14 @@ async def transcribe_audio(
                 except Exception as e:
                     task_manager.error_download(progress_model_name, str(e))
 
-            task_manager.start_download(progress_model_name)
-            create_background_task(download_whisper_background())
+            # Each poll during a download lands here: start the download once,
+            # not once per poll (DLU-524).
+            in_flight = any(
+                t.model_name == progress_model_name for t in task_manager.get_pending_downloads()
+            )
+            if not in_flight:
+                task_manager.start_download(progress_model_name)
+                create_background_task(download_whisper_background())
 
             raise HTTPException(
                 status_code=202,
